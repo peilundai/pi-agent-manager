@@ -1,6 +1,6 @@
 import { existsSync, realpathSync, watch as watchDirectory } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { readdir, realpath, rm, stat } from "node:fs/promises";
 import type { SessionSummary } from "../shared/model";
 import { parseSessionFile, type ParsedSession } from "./session-parser";
@@ -262,6 +262,18 @@ function watchSessionDirectory(
     retryTimer = undefined;
   };
 
+  // Try again after a growing delay, so a failure that persists cannot spin re-creating watchers.
+  const scheduleRetry = (): void => {
+    if (disposed || retryTimer) return;
+    const delay = retryDelay;
+    retryDelay = Math.min(retryDelay * 2, WATCH_RETRY_MAX_MS);
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      arm();
+    }, delay);
+    retryTimer.unref?.();
+  };
+
   const close = (): void => {
     const watcher = current;
     current = undefined;
@@ -272,27 +284,23 @@ function watchSessionDirectory(
     }
   };
 
-  const start = (directory: string, listener: (event: string) => void): DirectoryWatcher | undefined => {
+  const start = (
+    directory: string,
+    listener: (event: string, filename: string | null) => void,
+  ): DirectoryWatcher | undefined => {
     try {
-      const watcher = watch(directory, (event) => {
+      const watcher = watch(directory, (event, filename) => {
         if (disposed || current !== watcher) return;
-        // The watcher works again, so the next error starts from the shortest delay.
+        // The watcher works again, so the next failure starts from the shortest delay.
         retryDelay = WATCH_RETRY_MIN_MS;
-        listener(event);
+        listener(event, filename);
       });
       watcher.on("error", () => {
         // The directory was removed, renamed or became inaccessible (EPERM on Windows).
         if (disposed || current !== watcher) return;
         close();
         onChange();
-        // Re-arm after a growing delay, so an error that persists cannot spin re-creating watchers.
-        const delay = retryDelay;
-        retryDelay = Math.min(retryDelay * 2, WATCH_RETRY_MAX_MS);
-        retryTimer = setTimeout(() => {
-          retryTimer = undefined;
-          arm();
-        }, delay);
-        retryTimer.unref?.();
+        scheduleRetry();
       });
       return watcher;
     } catch {
@@ -312,17 +320,26 @@ function watchSessionDirectory(
       });
       if (current) return;
     }
-    // Wait for the directory by watching its nearest existing ancestor, then move closer.
+    // Wait for the directory by watching its nearest existing ancestor, then move closer. Only
+    // the entry on the way to the target (or the ancestor itself) matters, so a busy ancestor
+    // such as the home directory does not cost a file-system check per event.
     const ancestor = nearestExistingAncestor(target);
-    if (!ancestor) return;
-    current = start(ancestor, () => {
-      if (existsSync(target)) {
-        arm();
-        onChange();
-      } else if (nearestExistingAncestor(target) !== ancestor) {
-        arm();
-      }
-    });
+    if (ancestor) {
+      const next = relative(ancestor, target).split(sep)[0];
+      const relevant = (filename: string | null): boolean =>
+        filename === null || filename === next || filename === basename(ancestor);
+      current = start(ancestor, (_event, filename) => {
+        if (!relevant(filename)) return;
+        if (existsSync(target)) {
+          arm();
+          onChange();
+        } else if (nearestExistingAncestor(target) !== ancestor) {
+          arm();
+        }
+      });
+    }
+    // Nothing could be watched (for example EMFILE or EPERM): try again later rather than stop.
+    if (!current) scheduleRetry();
   };
 
   arm();

@@ -250,6 +250,59 @@ describe("PiSessionRepository", () => {
     expect(() => watcher.dispose()).not.toThrow();
   });
 
+  it("keeps retrying when no watcher can be started, until one can", async () => {
+    const root = await temporaryRoot();
+    const sessionDir = join(root, "sessions");
+    await mkdir(sessionDir);
+    const fake = fakeWatch();
+    let failures = 2;
+    const repository = new PiSessionRepository({
+      sessionDir,
+      watchDirectory: (directory, listener) => {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("EMFILE");
+        }
+        return fake.watch(directory, listener);
+      },
+    });
+    vi.useFakeTimers();
+    const watcher = repository.watch(root, () => undefined);
+
+    // The first attempt tries the directory and its ancestor; both fail, so a retry is scheduled.
+    expect(fake.open()).toEqual([]);
+    vi.advanceTimersByTime(WATCH_RETRY_MIN_MS);
+    expect(fake.directories()).toEqual([sessionDir]);
+
+    watcher.dispose();
+    expect(fake.open()).toEqual([]);
+  });
+
+  it("ignores ancestor events that are not on the way to the session directory", async () => {
+    const root = await temporaryRoot();
+    const sessionDir = join(root, "agent", "sessions");
+    const fake = fakeWatch();
+    const repository = new PiSessionRepository({ sessionDir, watchDirectory: fake.watch });
+    let changes = 0;
+    const watcher = repository.watch(root, () => {
+      changes += 1;
+    });
+    expect(fake.directories()).toEqual([root]);
+    const [ancestor] = fake.open();
+
+    // An unrelated entry appearing in the ancestor does not move the watcher.
+    await mkdir(join(root, "agent"));
+    ancestor?.listener("rename", "unrelated.txt");
+    expect(fake.open()).toEqual([ancestor]);
+
+    // The entry on the way to the target does.
+    ancestor?.listener("rename", "agent");
+    expect(fake.directories()).toEqual([join(root, "agent")]);
+    expect(changes).toBe(0);
+
+    watcher.dispose();
+  });
+
   it("follows the session location from the environment Pi runs with", async () => {
     // The workspace exists here, so list() compares real paths (macOS tmp is under /private).
     const root = await realpath(await temporaryRoot());
