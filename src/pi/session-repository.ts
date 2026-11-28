@@ -57,11 +57,11 @@ function expandHome(path: string): string {
   return resolve(path);
 }
 
-/** Pi names its session directory after its physical working directory, so resolve symlinks first. */
 /**
- * The workspace's physical path, resolved the same way as `list()` (`fs/promises` `realpath`,
- * which is native). The JavaScript `realpathSync` keeps Windows 8.3 short names such as
- * `RUNNER~1`, so watching would follow a different session directory than listing.
+ * Pi names its session directory after its physical working directory, so resolve symlinks
+ * first, the same way as `list()` (`fs/promises` `realpath`, which is native). The JavaScript
+ * `realpathSync` keeps Windows 8.3 short names such as `RUNNER~1`, so watching would follow a
+ * different session directory than listing.
  */
 function workspacePath(cwd: string): string {
   try {
