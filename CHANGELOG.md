@@ -2,7 +2,7 @@
 
 All notable changes to Pi Coding Agent for VS Code, formerly Pi Agent Manager, are documented here. (During development of 0.2.0 it was briefly called "Pi Chat".)
 
-## Unreleased
+## 0.4.1 — 2026-11-28
 
 ### Changed
 
@@ -13,6 +13,10 @@ All notable changes to Pi Coding Agent for VS Code, formerly Pi Agent Manager, a
 - Images between about 4.5 MB and the 10 MB attachment limit no longer vanish from the chat when Pi echoes the message or the chat reloads.
 - **Attach** checks a picked image's size before reading it, so an oversized file is never loaded into memory.
 - Pasting or dropping an image that is too large or of an unsupported type now shows a notice instead of doing nothing.
+- **Windows:** Pi installed through npm (a `.cmd` file) failed to start, in chats and in terminal tabs, because its command line was quoted twice. ([#69](https://github.com/peilundai/pi-agent-manager/pull/69))
+- When Pi fails to start, the message you sent now shows the error instead of staying pending forever. ([#71](https://github.com/peilundai/pi-agent-manager/pull/71))
+- When Pi exits, its last error output and any final messages are no longer cut off. ([#72](https://github.com/peilundai/pi-agent-manager/pull/72))
+- **Past Chats** no longer crashes the extension when a session folder is removed or renamed, and picks up chats in a folder that Pi creates after the window opened, without a reload. ([#70](https://github.com/peilundai/pi-agent-manager/pull/70))
 
 ## 0.4.0 — 2026-11-16
 
