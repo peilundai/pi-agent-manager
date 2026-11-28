@@ -1,6 +1,6 @@
-import { realpathSync, watch as watchDirectory, type FSWatcher } from "node:fs";
+import { existsSync, realpathSync, watch as watchDirectory } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { readdir, realpath, rm, stat } from "node:fs/promises";
 import type { SessionSummary } from "../shared/model";
 import { parseSessionFile, type ParsedSession } from "./session-parser";
@@ -18,7 +18,23 @@ export interface SessionRepositoryOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   archiveStore?: ArchiveStore;
+  /** Starts a directory watcher; replaceable in tests. Defaults to a non-persistent `fs.watch`. */
+  watchDirectory?: WatchDirectory;
 }
+
+/** The part of `fs.FSWatcher` that session watching relies on. */
+export interface DirectoryWatcher {
+  close(): void;
+  on(event: "error", listener: (error: Error) => void): unknown;
+}
+
+export type WatchDirectory = (
+  directory: string,
+  listener: (event: string, filename: string | null) => void,
+) => DirectoryWatcher;
+
+const defaultWatchDirectory: WatchDirectory = (directory, listener) =>
+  watchDirectory(directory, { persistent: false }, (event, filename) => listener(event, filename));
 
 export interface Disposable {
   dispose(): void;
@@ -41,10 +57,15 @@ function expandHome(path: string): string {
   return resolve(path);
 }
 
-/** Pi names its session directory after its physical working directory, so resolve symlinks first. */
+/**
+ * Pi names its session directory after its physical working directory, so resolve symlinks
+ * first, the same way as `list()` (`fs/promises` `realpath`, which is native). The JavaScript
+ * `realpathSync` keeps Windows 8.3 short names such as `RUNNER~1`, so watching would follow a
+ * different session directory than listing.
+ */
 function workspacePath(cwd: string): string {
   try {
-    return realpathSync(cwd);
+    return realpathSync.native(cwd);
   } catch {
     return resolve(cwd);
   }
@@ -143,18 +164,20 @@ export class PiSessionRepository {
     this.cache.delete(transcript);
   }
 
+  /**
+   * Watches the workspace's session directories. A directory that does not exist yet (a new
+   * workspace before Pi writes its first transcript) is waited for by watching its nearest
+   * existing ancestor, and a watcher that fails or loses its directory is re-armed, so
+   * transcript changes are picked up without a reload and watcher errors never escape.
+   */
   watch(cwd: string, onChange: () => void): Disposable {
-    const watchers: FSWatcher[] = [];
-    for (const directory of this.directories(workspacePath(cwd))) {
-      try {
-        watchers.push(watchDirectory(directory, { persistent: false }, onChange));
-      } catch {
-        // A session directory is optional until Pi writes its first transcript.
-      }
-    }
+    const watch = this.options.watchDirectory ?? defaultWatchDirectory;
+    const watchers = this.directories(workspacePath(cwd)).map((directory) =>
+      watchSessionDirectory(directory, watch, onChange),
+    );
     return {
       dispose: () => {
-        for (const watcher of watchers) watcher.close();
+        for (const watcher of watchers) watcher.dispose();
       },
     };
   }
@@ -210,6 +233,123 @@ export class PiSessionRepository {
     await Promise.all(Array.from({ length: count }, worker));
     return sessions;
   }
+}
+
+function nearestExistingAncestor(path: string): string | undefined {
+  for (let directory = dirname(path); ; directory = dirname(directory)) {
+    if (existsSync(directory)) return directory;
+    if (dirname(directory) === directory) return undefined;
+  }
+}
+
+/** First delay before re-arming a watcher that errored; doubles per consecutive error. */
+export const WATCH_RETRY_MIN_MS = 1_000;
+/** Longest delay between re-arm attempts while a watcher keeps erroring. */
+export const WATCH_RETRY_MAX_MS = 30_000;
+
+function watchSessionDirectory(
+  target: string,
+  watch: WatchDirectory,
+  onChange: () => void,
+): Disposable {
+  let current: DirectoryWatcher | undefined;
+  let disposed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryDelay = WATCH_RETRY_MIN_MS;
+
+  const cancelRetry = (): void => {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = undefined;
+  };
+
+  // Try again after a growing delay, so a failure that persists cannot spin re-creating watchers.
+  const scheduleRetry = (): void => {
+    if (disposed || retryTimer) return;
+    const delay = retryDelay;
+    retryDelay = Math.min(retryDelay * 2, WATCH_RETRY_MAX_MS);
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      arm();
+    }, delay);
+    retryTimer.unref?.();
+  };
+
+  const close = (): void => {
+    const watcher = current;
+    current = undefined;
+    try {
+      watcher?.close();
+    } catch {
+      // Closing a watcher whose directory has gone can fail; it is discarded either way.
+    }
+  };
+
+  const start = (
+    directory: string,
+    listener: (event: string, filename: string | null) => void,
+  ): DirectoryWatcher | undefined => {
+    try {
+      const watcher = watch(directory, (event, filename) => {
+        if (disposed || current !== watcher) return;
+        // The watcher works again, so the next failure starts from the shortest delay.
+        retryDelay = WATCH_RETRY_MIN_MS;
+        listener(event, filename);
+      });
+      watcher.on("error", () => {
+        // The directory was removed, renamed or became inaccessible (EPERM on Windows).
+        if (disposed || current !== watcher) return;
+        close();
+        onChange();
+        scheduleRetry();
+      });
+      return watcher;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const arm = (): void => {
+    cancelRetry();
+    close();
+    if (disposed) return;
+    if (existsSync(target)) {
+      current = start(target, (event) => {
+        // A rename can mean the watched directory itself went away; wait for it to return.
+        if (event === "rename" && !existsSync(target)) arm();
+        onChange();
+      });
+      if (current) return;
+    }
+    // Wait for the directory by watching its nearest existing ancestor, then move closer. Only
+    // the entry on the way to the target (or the ancestor itself) matters, so a busy ancestor
+    // such as the home directory does not cost a file-system check per event.
+    const ancestor = nearestExistingAncestor(target);
+    if (ancestor) {
+      const next = relative(ancestor, target).split(sep)[0];
+      const relevant = (filename: string | null): boolean =>
+        filename === null || filename === next || filename === basename(ancestor);
+      current = start(ancestor, (_event, filename) => {
+        if (!relevant(filename)) return;
+        if (existsSync(target)) {
+          arm();
+          onChange();
+        } else if (nearestExistingAncestor(target) !== ancestor) {
+          arm();
+        }
+      });
+    }
+    // Nothing could be watched (for example EMFILE or EPERM): try again later rather than stop.
+    if (!current) scheduleRetry();
+  };
+
+  arm();
+  return {
+    dispose: () => {
+      disposed = true;
+      cancelRetry();
+      close();
+    },
+  };
 }
 
 export async function listWorkspaceSessions(
