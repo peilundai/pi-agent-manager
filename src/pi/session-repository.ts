@@ -237,6 +237,11 @@ function nearestExistingAncestor(path: string): string | undefined {
   }
 }
 
+/** First delay before re-arming a watcher that errored; doubles per consecutive error. */
+export const WATCH_RETRY_MIN_MS = 1_000;
+/** Longest delay between re-arm attempts while a watcher keeps erroring. */
+export const WATCH_RETRY_MAX_MS = 30_000;
+
 function watchSessionDirectory(
   target: string,
   watch: WatchDirectory,
@@ -244,6 +249,13 @@ function watchSessionDirectory(
 ): Disposable {
   let current: DirectoryWatcher | undefined;
   let disposed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryDelay = WATCH_RETRY_MIN_MS;
+
+  const cancelRetry = (): void => {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = undefined;
+  };
 
   const close = (): void => {
     const watcher = current;
@@ -258,13 +270,24 @@ function watchSessionDirectory(
   const start = (directory: string, listener: (event: string) => void): DirectoryWatcher | undefined => {
     try {
       const watcher = watch(directory, (event) => {
-        if (!disposed && current === watcher) listener(event);
+        if (disposed || current !== watcher) return;
+        // The watcher works again, so the next error starts from the shortest delay.
+        retryDelay = WATCH_RETRY_MIN_MS;
+        listener(event);
       });
       watcher.on("error", () => {
         // The directory was removed, renamed or became inaccessible (EPERM on Windows).
         if (disposed || current !== watcher) return;
-        arm();
+        close();
         onChange();
+        // Re-arm after a growing delay, so an error that persists cannot spin re-creating watchers.
+        const delay = retryDelay;
+        retryDelay = Math.min(retryDelay * 2, WATCH_RETRY_MAX_MS);
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          arm();
+        }, delay);
+        retryTimer.unref?.();
       });
       return watcher;
     } catch {
@@ -273,6 +296,7 @@ function watchSessionDirectory(
   };
 
   const arm = (): void => {
+    cancelRetry();
     close();
     if (disposed) return;
     if (existsSync(target)) {
@@ -300,6 +324,7 @@ function watchSessionDirectory(
   return {
     dispose: () => {
       disposed = true;
+      cancelRetry();
       close();
     },
   };

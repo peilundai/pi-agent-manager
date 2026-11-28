@@ -2,12 +2,14 @@ import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { EventEmitter } from "node:events";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   encodeWorkspaceDirectory,
   PiSessionRepository,
   type ArchiveStore,
   type WatchDirectory,
+  WATCH_RETRY_MAX_MS,
+  WATCH_RETRY_MIN_MS,
 } from "../src/pi/session-repository";
 
 class FakeWatcher extends EventEmitter {
@@ -64,6 +66,7 @@ async function temporaryRoot(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.all(temporaryRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -129,6 +132,7 @@ describe("PiSessionRepository", () => {
     const fake = fakeWatch();
     const repository = new PiSessionRepository({ sessionDir, watchDirectory: fake.watch });
     let changes = 0;
+    vi.useFakeTimers();
     const watcher = repository.watch(root, () => {
       changes += 1;
     });
@@ -138,6 +142,8 @@ describe("PiSessionRepository", () => {
     expect(() => first?.emit("error", Object.assign(new Error("EPERM"), { code: "EPERM" }))).not.toThrow();
     expect(first?.closed).toBe(true);
     expect(changes).toBe(1);
+    expect(fake.open()).toEqual([]);
+    vi.advanceTimersByTime(WATCH_RETRY_MIN_MS);
     expect(fake.open().map((open) => open.directory)).toEqual([sessionDir]);
 
     // A late error from the discarded watcher is still handled and ignored.
@@ -145,6 +151,48 @@ describe("PiSessionRepository", () => {
     expect(changes).toBe(1);
 
     watcher.dispose();
+    expect(fake.open()).toEqual([]);
+  });
+
+  it("backs off while a watcher keeps erroring, and resets once it works", async () => {
+    const root = await temporaryRoot();
+    const sessionDir = join(root, "sessions");
+    await mkdir(sessionDir);
+    const fake = fakeWatch();
+    const repository = new PiSessionRepository({ sessionDir, watchDirectory: fake.watch });
+    let changes = 0;
+    vi.useFakeTimers();
+    const watcher = repository.watch(root, () => {
+      changes += 1;
+    });
+
+    // Each consecutive error waits twice as long before re-arming, up to the cap.
+    const delays: number[] = [];
+    let delay = WATCH_RETRY_MIN_MS;
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      fake.open()[0]?.emit("error", new Error("EPERM"));
+      expect(fake.open()).toEqual([]);
+      vi.advanceTimersByTime(delay - 1);
+      expect(fake.open()).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(fake.open()).toHaveLength(1);
+      delays.push(delay);
+      delay = Math.min(delay * 2, WATCH_RETRY_MAX_MS);
+    }
+    expect(delays.at(-1)).toBe(WATCH_RETRY_MAX_MS);
+    expect(fake.watchers).toHaveLength(8);
+    expect(changes).toBe(7);
+
+    // An event from a working watcher resets the backoff.
+    fake.open()[0]?.listener("change", "new.jsonl");
+    fake.open()[0]?.emit("error", new Error("EPERM"));
+    vi.advanceTimersByTime(WATCH_RETRY_MIN_MS);
+    expect(fake.open()).toHaveLength(1);
+
+    // Disposing cancels a pending re-arm.
+    fake.open()[0]?.emit("error", new Error("EPERM"));
+    watcher.dispose();
+    vi.advanceTimersByTime(WATCH_RETRY_MAX_MS);
     expect(fake.open()).toEqual([]);
   });
 
