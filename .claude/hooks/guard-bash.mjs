@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// PreToolUse(Bash): deterministic guardrails for rules that must never fail.
+// PreToolUse(Bash): accident guardrails for rules that must never fail. Best-effort: a string match that
+// catches ordinary commands but not deliberate bypasses (eval, $(...), aliases, variables).
 // Denies: AI attribution in commits/PRs/comments/releases, agent commit authors,
 // pushes to main, force-pushes, tag pushes (they trigger releases), merging,
 // and publishing. Prints a PreToolUse deny decision; exits 0 otherwise.
@@ -20,8 +21,26 @@ const cmd = String(input?.tool_input?.command ?? "");
 const cwd = input?.cwd || process.cwd();
 if (!cmd.trim()) process.exit(0);
 
-// Split into simple segments so `cd x && git push` is checked per command.
-const segments = cmd.split(/&&|\|\||;|\n|\|/).map((s) => s.trim()).filter(Boolean);
+// Split into simple segments at &&, ||, ;, newline and |, but only outside quotes,
+// so text inside a commit message or PR body (`git commit -m "fix; git push origin main"`) is not a command.
+const splitOutsideQuotes = (s) => {
+  const out = []; let cur = ""; let q = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) { cur += c; if (c === "\\" && q === '"' && i + 1 < s.length) cur += s[++i]; else if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    const two = s.slice(i, i + 2);
+    if (two === "&&" || two === "||") { out.push(cur); cur = ""; i++; continue; }
+    if (c === ";" || c === "\n" || c === "|") { out.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  // Unterminated quote (e.g. an apostrophe in a heredoc body): fall back to the naive split,
+  // which can over-block but never lets a later command slip through unseen.
+  if (q) return s.split(/&&|\|\||;|\n|\|/).map((x) => x.trim()).filter(Boolean);
+  return out.map((x) => x.trim()).filter(Boolean);
+};
+const segments = splitOutsideQuotes(cmd);
 
 // 1. Attribution: scan any command that writes to git or GitHub, plus message files it references.
 const WRITES = /\bgit\s+(commit|tag|notes|merge|rebase)\b|\bgh\s+(pr|issue|release|api|gist)\b/;
@@ -76,7 +95,10 @@ const innerCommands = segments.flatMap((seg) => {
     if (/^(bash|sh|zsh|dash)$/.test(w[i].split("/").pop()) && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w[i + 1])) out.push(w[i + 2] ?? "");
   }
   return out;
-}).flatMap((inner) => inner.split(/&&|\|\||;|\n|\|/).map((x) => x.trim()).filter(Boolean));
+}).flatMap((inner) => splitOutsideQuotes(inner));
+// Remove quoted spans so words inside messages aren't mistaken for commands.
+const stripQuoted = (s) => s.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, " ");
+
 const allSegments = [...segments, ...innerCommands];
 
 for (const seg of allSegments) {
@@ -102,23 +124,47 @@ for (const seg of allSegments) {
     const refspecs = positional.slice(1);
     // Destination of a refspec: the part after ':' if any, else the whole refspec; '+' = force.
     const destination = (r) => r.replace(/^\+/, "").split(":").pop();
-    const targetsMain = refspecs.some((r) => /^(refs\/heads\/)?(main|master)$/.test(destination(r)));
+    // A wildcard destination (refs/heads/*:refs/heads/*, *:*) updates every branch, including main.
+    const targetsMain = refspecs.some((r) => {
+      const d = destination(r);
+      if (/^(refs\/heads\/)?(main|master)$/.test(d)) return true;
+      if (/^refs\/tags\//.test(d) || !d.includes("*")) return false;
+      // Wildcard branch destination: matches main only if its glob can match "main" or "refs/heads/main".
+      const rx = new RegExp("^" + d.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
+      return rx.test("main") || rx.test("refs/heads/main") || rx.test("master") || rx.test("refs/heads/master");
+    });
+    const pushesAllBranches = args.some((a) => /^--(all|branches)$/.test(a));
     const onMain = () => {
       const b = currentBranch();
-      if (b === "HEAD") return ""; // detached HEAD: check upstream below
-      return b;
+      if (b !== "HEAD") return b;
+      // Detached HEAD: on main if HEAD is the tip of a local or remote main/master.
+      for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+        try {
+          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
+              execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
+        } catch { /* ref missing */ }
+      }
+      return "";
     };
-    const bare = refspecs.length === 0 || refspecs.some((r) => /^HEAD$/.test(r));
-    if (targetsMain || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
+    // HEAD synonyms git accepts: @, @{0}, HEAD~0, HEAD^0.
+    const isHeadSynonym = (r) => /^(HEAD|@)(~0|\^0)?$|^HEAD@\{0\}$|^@\{0\}$/.test(r);
+    const pushesCurrentUpstream = refspecs.some((r) => r === "@{u}" || r === "@{upstream}");
+    const bare = refspecs.length === 0 || refspecs.some(isHeadSynonym) || pushesCurrentUpstream || pushesAllBranches;
+    if (targetsMain || pushesAllBranches || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
   }
-  // 3. Merging and approving belong to the maintainer.
-  if (/\bgh\s+pr\s+merge\b/.test(seg)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
-  if (/\bgh\s+pr\s+review\b.*--approve\b/.test(seg)) deny("Blocked: approving reviews is the maintainer's call.");
+  // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
+  const unquoted = stripQuoted(seg);
+  if (/\bgh\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+  if (/\bgh\s+pr\s+review\b.*--approve\b/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
   // 4. Publishing.
-  if (/\b(vsce|ovsx)\s+(publish|unpublish)\b|\bnpm\s+(publish|unpublish)\b/.test(seg)) {
+  if (/\b(vsce|ovsx)\s+(publish|unpublish)\b|\bnpm\s+(publish|unpublish)\b/.test(unquoted)) {
     deny("Blocked: publishing runs only from the release workflow after the maintainer merges a release PR.");
   }
-  if (/\bgh\s+release\s+(create|delete|edit|upload)\b|\bgh\s+workflow\s+run\b.*\brelease\b/.test(seg)) {
+  if (/\bgh\s+release\s+(create|delete|edit|upload)\b/.test(unquoted)) {
+    deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
+  }
+  // Workflow names can be quoted (`gh workflow run "release.yml"`), so compare argument contents without quotes.
+  if (/\bgh\s+workflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
 }
