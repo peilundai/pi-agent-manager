@@ -195,10 +195,11 @@ for (const seg of allSegments) {
     const bare = refspecs.length === 0 || refspecs.some(isHeadSynonym) || pushesCurrentUpstream || pushesAllBranches;
     if (targetsMain || pushesAllBranches || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
   }
+  const GH_API = /\bgh(?:\.(?:exe|cmd|bat))?\s+api\b/;
   // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
   const unquoted = stripQuoted(seg);
   if (/\bgh(?:\.(?:exe|cmd|bat))?\b(?:\s+-{1,2}[\w-]+(?:=\S+)?(?:\s+(?!pr\b|issue\b|release\b|api\b|workflow\b|repo\b)\S+)?)*\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
-  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\bpr\s+review\b.*--approve\b/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\bpr\s+review\b/.test(unquoted) && /(?:^|\s)(?:--approve|-[a-zA-Z]*a)(?:[=\s]|$)/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
   // 4. Publishing.
   if (/\b(vsce|ovsx)\s+(publish|unpublish)\b|\bnpm\s+(publish|unpublish)\b/.test(unquoted)) {
     deny("Blocked: publishing runs only from the release workflow after the maintainer merges a release PR.");
@@ -207,15 +208,15 @@ for (const seg of allSegments) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
   // REST equivalents: PUT /repos/{o}/{r}/pulls/N/merge, and a review submitted with event=APPROVE.
-  if (/\bgh\s+api\b/.test(unquoted) && /\/pulls\/\d+\/merge\b/.test(unquoted)) {
+  if (GH_API.test(unquoted) && /\/pulls\/\d+\/merge\b/.test(unquoted)) {
     deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
   }
-  if (/\bgh\s+api\b/.test(unquoted) && /\/pulls\/\d+\/reviews\b/.test(seg) && /event(=|\s+)["']?APPROVE/i.test(seg)) {
+  if (GH_API.test(unquoted) && /\/pulls\/\d+\/reviews\b/.test(seg) && /event(=|\s+)["']?APPROVE/i.test(seg)) {
     deny("Blocked: approving reviews is the maintainer's call.");
   }
   // GraphQL: mergePullRequest / enablePullRequestAutoMerge merge a PR; an approving review uses event: APPROVE.
   // The mutation is usually inside a quoted query string, so match the raw segment.
-  if (/\bgh(?:\.(?:exe|cmd|bat))?\s+api\s+graphql\b/.test(unquoted)) {
+  if (GH_API.test(unquoted) && /\bgraphql\b/.test(unquoted)) {
     if (/\b(mergePullRequest|enablePullRequestAutoMerge)\b/.test(seg)) {
       deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
     }
