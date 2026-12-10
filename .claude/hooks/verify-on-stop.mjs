@@ -41,7 +41,7 @@ const stamp = resolve(root, git("rev-parse", "--git-dir"), "claude-verify-stamp"
 if (existsSync(stamp) && readFileSync(stamp, "utf8") === key) process.exit(0);
 
 for (const script of SCRIPTS) {
-  const r = spawnSync("npm", ["run", "--silent", script], { cwd: root, encoding: "utf8" });
+  const r = spawnSync("npm", ["run", "--silent", script], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (r.status !== 0) {
     const tail = `${r.stdout}${r.stderr}`.trim().split("\n").slice(-40).join("\n");
     process.stdout.write(JSON.stringify({ decision: "block", reason: `\`npm run ${script}\` failed. Fix it before finishing:\n${tail}` }));

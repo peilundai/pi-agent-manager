@@ -7,6 +7,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
+import { homedir } from "node:os";
 
 const deny = (reason) => {
   process.stdout.write(JSON.stringify({
@@ -65,13 +66,16 @@ if (WRITES.test(cmd)) {
   }
 }
 
-const currentBranch = () => {
-  try { return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+const currentBranch = (at = { cwd, gitDir: null }) => {
+  const env = at.gitDir ? { ...process.env, GIT_DIR: at.gitDir } : process.env;
+  try { return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: at.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
   catch { return ""; }
 };
 
 // Split shell words, keeping quoted strings together.
-const words = (s) => (s.match(/"(?:\\.|[^"\\])*"|'(?:[^'\\]|\\.)*[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ""));
+const words = (s) => (s.match(/"(?:\\.|[^"\\])*"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ""));
+// Executable name without a path or a Windows suffix: "/usr/bin/git" -> "git", "gh.exe" -> "gh".
+const exeName = (w) => w.split(/[\\/]/).pop().replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
 const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"]);
 
 // Locate `git ... push` inside a segment, allowing global options (git -C x -c k=v push)
@@ -79,12 +83,42 @@ const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "
 const pushArgs = (seg) => {
   const w = words(seg);
   for (let i = 0; i < w.length; i++) {
-    if (w[i] !== "git" && !w[i].endsWith("/git")) continue;
+    if (exeName(w[i]) !== "git") continue;
     let j = i + 1;
-    while (j < w.length && w[j].startsWith("-")) j += GIT_GLOBAL_WITH_VALUE.has(w[j]) ? 2 : 1;
-    if (w[j] === "push") return w.slice(j + 1);
+    const repo = { dirs: [], gitDir: null, workTree: null };
+    while (j < w.length && w[j].startsWith("-")) {
+      const a = w[j];
+      const eq = a.indexOf("=");
+      const [name, inline] = a.startsWith("--") && eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : [a, null];
+      if (name === "-C" || name === "--git-dir" || name === "--work-tree") {
+        const v = inline ?? w[j + 1];
+        if (name === "-C") repo.dirs.push(v);
+        else if (name === "--git-dir") repo.gitDir = v;
+        else repo.workTree = v;
+        j += inline === null ? 2 : 1;
+        continue;
+      }
+      j += GIT_GLOBAL_WITH_VALUE.has(a) ? 2 : 1;
+    }
+    if (w[j] === "push") return { args: w.slice(j + 1), repo };
   }
   return null;
+};
+
+// Directory the push runs in: the shell cwd after any earlier `cd`, then git's own -C chain.
+// Other directory changes (pushd, subshells, variables) are not tracked; the guard is best-effort.
+const isDirChange = (seg) => /^(cd|pushd)\s/.test(seg.trim());
+const applyCd = (base, seg) => {
+  const w = words(seg.trim());
+  if (w[0] !== "cd" || w.length < 2 || w[1] === "-") return base;
+  const t = w[1] === "~" || w[1].startsWith("~/") ? homedir() + w[1].slice(1) : w[1];
+  return resolve(base, t);
+};
+const pushDir = (base, repo) => {
+  let d = base;
+  for (const c of repo.dirs) d = resolve(d, c ?? "");
+  if (repo.workTree) d = resolve(d, repo.workTree);
+  return { cwd: d, gitDir: repo.gitDir ? resolve(d, repo.gitDir) : null };
 };
 
 // Wrappers that run a command string: check the inner string as its own command list.
@@ -101,10 +135,14 @@ const stripQuoted = (s) => s.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, " ");
 
 const allSegments = [...segments, ...innerCommands];
 
+let shellCwd = cwd;
 for (const seg of allSegments) {
+  if (isDirChange(seg)) { shellCwd = applyCd(shellCwd, seg); continue; }
   // 2. Pushes.
-  const args = pushArgs(seg);
-  if (args) {
+  const push = pushArgs(seg);
+  if (push) {
+    const { args, repo } = push;
+    const at = pushDir(shellCwd, repo);
     const isForce = (a) => /^--(force|force-with-lease(=.*)?|force-if-includes|mirror)$/.test(a) || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a);
     const isDelete = (a) => a === "--delete" || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(a);
     if (args.some(isForce) || args.some(isDelete) || args.some((a) => /^\+/.test(a)) || args.some((a) => /^:\S/.test(a))) {
@@ -139,13 +177,14 @@ for (const seg of allSegments) {
     });
     const pushesAllBranches = args.some((a) => /^--(all|branches)$/.test(a));
     const onMain = () => {
-      const b = currentBranch();
+      const b = currentBranch(at);
+      const env = at.gitDir ? { ...process.env, GIT_DIR: at.gitDir } : process.env;
       if (b !== "HEAD") return b;
       // Detached HEAD: on main if HEAD is the tip of a local or remote main/master.
       for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
         try {
-          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
-              execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
+          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd: at.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
+              execFileSync("git", ["rev-parse", "HEAD"], { cwd: at.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
         } catch { /* ref missing */ }
       }
       return "";
@@ -158,13 +197,13 @@ for (const seg of allSegments) {
   }
   // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
   const unquoted = stripQuoted(seg);
-  if (/\bgh\b(?:\s+-{1,2}[\w-]+(?:=\S+)?(?:\s+(?!pr\b|issue\b|release\b|api\b|workflow\b|repo\b)\S+)?)*\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
-  if (/\bgh\b.*\bpr\s+review\b.*--approve\b/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b(?:\s+-{1,2}[\w-]+(?:=\S+)?(?:\s+(?!pr\b|issue\b|release\b|api\b|workflow\b|repo\b)\S+)?)*\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\bpr\s+review\b.*--approve\b/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
   // 4. Publishing.
   if (/\b(vsce|ovsx)\s+(publish|unpublish)\b|\bnpm\s+(publish|unpublish)\b/.test(unquoted)) {
     deny("Blocked: publishing runs only from the release workflow after the maintainer merges a release PR.");
   }
-  if (/\bgh\b.*\brelease\s+(create|delete|edit|upload)\b/.test(unquoted)) {
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\brelease\s+(create|delete|edit|upload)\b/.test(unquoted)) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
   // REST equivalents: PUT /repos/{o}/{r}/pulls/N/merge, and a review submitted with event=APPROVE.
@@ -174,8 +213,18 @@ for (const seg of allSegments) {
   if (/\bgh\s+api\b/.test(unquoted) && /\/pulls\/\d+\/reviews\b/.test(seg) && /event(=|\s+)["']?APPROVE/i.test(seg)) {
     deny("Blocked: approving reviews is the maintainer's call.");
   }
+  // GraphQL: mergePullRequest / enablePullRequestAutoMerge merge a PR; an approving review uses event: APPROVE.
+  // The mutation is usually inside a quoted query string, so match the raw segment.
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\s+api\s+graphql\b/.test(unquoted)) {
+    if (/\b(mergePullRequest|enablePullRequestAutoMerge)\b/.test(seg)) {
+      deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+    }
+    if (/\bAPPROVE\b/.test(seg) && /\b(addPullRequestReview|submitPullRequestReview)\b/.test(seg)) {
+      deny("Blocked: approving reviews is the maintainer's call.");
+    }
+  }
   // Workflow names can be quoted (`gh workflow run "release.yml"`), so compare argument contents without quotes.
-  if (/\bgh\b.*\bworkflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\bworkflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
 }
