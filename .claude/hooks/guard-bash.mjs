@@ -32,7 +32,9 @@ const splitOutsideQuotes = (s) => {
     if (c === '"' || c === "'") { q = c; cur += c; continue; }
     const two = s.slice(i, i + 2);
     if (two === "&&" || two === "||") { out.push(cur); cur = ""; i++; continue; }
-    if (c === ";" || c === "\n" || c === "|" || c === "&" || c === "(" || c === ")" || c === "{" || c === "}") { out.push(cur); cur = ""; continue; }
+    // Braces inside a git revision such as HEAD@{0} or @{u} are not grouping braces.
+    const revBrace = (c === "{" && s[i - 1] === "@") || (c === "}" && /@\{[^{}]*$/.test(cur));
+    if (c === ";" || c === "\n" || c === "|" || c === "&" || c === "(" || c === ")" || ((c === "{" || c === "}") && !revBrace)) { out.push(cur); cur = ""; continue; }
     cur += c;
   }
   out.push(cur);
@@ -192,7 +194,7 @@ for (const seg of allSegments) {
     const pushesAllBranches = args.some((a) => /^--(all|branches)$/.test(a));
     const onMain = (where = at) => {
       const b = currentBranch(where);
-      const env = at.gitDir ? { ...process.env, GIT_DIR: at.gitDir } : process.env;
+      const env = where.gitDir ? { ...process.env, GIT_DIR: where.gitDir } : process.env;
       if (b !== "HEAD") return b;
       // Detached HEAD: on main if HEAD is the tip of a local or remote main/master.
       for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
