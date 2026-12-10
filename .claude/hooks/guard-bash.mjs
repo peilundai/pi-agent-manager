@@ -124,7 +124,16 @@ for (const seg of allSegments) {
     const refspecs = positional.slice(1);
     // Destination of a refspec: the part after ':' if any, else the whole refspec; '+' = force.
     const destination = (r) => r.replace(/^\+/, "").split(":").pop();
-    const targetsMain = refspecs.some((r) => /^(refs\/heads\/)?(main|master)$/.test(destination(r)));
+    // A wildcard destination (refs/heads/*:refs/heads/*, *:*) updates every branch, including main.
+    const targetsMain = refspecs.some((r) => {
+      const d = destination(r);
+      if (/^(refs\/heads\/)?(main|master)$/.test(d)) return true;
+      if (/^refs\/tags\//.test(d) || !d.includes("*")) return false;
+      // Wildcard branch destination: matches main only if its glob can match "main" or "refs/heads/main".
+      const rx = new RegExp("^" + d.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
+      return rx.test("main") || rx.test("refs/heads/main") || rx.test("master") || rx.test("refs/heads/master");
+    });
+    const pushesAllBranches = args.some((a) => /^--(all|branches)$/.test(a));
     const onMain = () => {
       const b = currentBranch();
       if (b !== "HEAD") return b;
@@ -137,8 +146,11 @@ for (const seg of allSegments) {
       }
       return "";
     };
-    const bare = refspecs.length === 0 || refspecs.some((r) => /^HEAD$/.test(r));
-    if (targetsMain || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
+    // HEAD synonyms git accepts: @, @{0}, HEAD~0, HEAD^0.
+    const isHeadSynonym = (r) => /^(HEAD|@)(~0|\^0)?$|^HEAD@\{0\}$|^@\{0\}$/.test(r);
+    const pushesCurrentUpstream = refspecs.some((r) => r === "@{u}" || r === "@{upstream}");
+    const bare = refspecs.length === 0 || refspecs.some(isHeadSynonym) || pushesCurrentUpstream || pushesAllBranches;
+    if (targetsMain || pushesAllBranches || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
   }
   // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
   const unquoted = stripQuoted(seg);
@@ -148,7 +160,11 @@ for (const seg of allSegments) {
   if (/\b(vsce|ovsx)\s+(publish|unpublish)\b|\bnpm\s+(publish|unpublish)\b/.test(unquoted)) {
     deny("Blocked: publishing runs only from the release workflow after the maintainer merges a release PR.");
   }
-  if (/\bgh\s+release\s+(create|delete|edit|upload)\b|\bgh\s+workflow\s+run\b.*\brelease\b/.test(unquoted)) {
+  if (/\bgh\s+release\s+(create|delete|edit|upload)\b/.test(unquoted)) {
+    deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
+  }
+  // Workflow names can be quoted (`gh workflow run "release.yml"`), so compare argument contents without quotes.
+  if (/\bgh\s+workflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
 }

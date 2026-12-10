@@ -13,7 +13,7 @@ const root = process.env.CLAUDE_PROJECT_DIR || input?.cwd || process.cwd();
 if (!file || !/\.(ts|tsx|mts|cts|mjs|js)$/.test(file)) process.exit(0);
 const abs = resolve(root, file);
 const rel = relative(root, abs);
-if (rel.startsWith("..") || /(^|\/)(node_modules|dist|coverage)\//.test(rel) || !existsSync(abs)) process.exit(0);
+if ((rel === ".." || rel.startsWith("../")) || /(^|\/)(node_modules|dist|coverage)\//.test(rel) || !existsSync(abs)) process.exit(0);
 if (!existsSync(resolve(root, "node_modules/.bin/eslint"))) process.exit(0); // deps not installed yet
 
 const r = spawnSync(resolve(root, "node_modules/.bin/eslint"), ["--no-warn-ignored", "--max-warnings=0", rel], { cwd: root, encoding: "utf8" });

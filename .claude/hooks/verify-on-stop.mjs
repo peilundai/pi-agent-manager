@@ -17,7 +17,7 @@ try { root = git("rev-parse", "--show-toplevel"); } catch { process.exit(0); }
 if (!existsSync(resolve(root, "node_modules"))) process.exit(0);
 
 const SCRIPTS = process.argv.slice(2).length ? process.argv.slice(2) : ["check", "test"];
-const PATHS = ["src", "test", "scripts", "package.json", "tsconfig.json", "tsconfig.test.json", "eslint.config.mjs", "vitest.config.ts"]
+const PATHS = ["src", "test", "scripts", "package.json", "tsconfig.json", "tsconfig.test.json", "eslint.config.mjs", "vitest.config.ts", "vitest.e2e.config.ts", "media", ".vscodeignore", ".claude"]
   .filter((p) => existsSync(resolve(root, p)));
 let base = "HEAD";
 try { base = git("merge-base", "HEAD", "origin/main"); } catch { /* no origin/main: compare with HEAD */ }
