@@ -13,7 +13,9 @@ let input;
 try { input = JSON.parse(readFileSync(0, "utf8")); } catch { deny("guard-files: could not parse hook input"); }
 const raw = input?.tool_input?.file_path ?? input?.tool_input?.notebook_path;
 if (!raw) process.exit(0);
-const root = input?.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
+// Project root: CLAUDE_PROJECT_DIR is the session's project root even after a `cd` into a
+// subdirectory; the hook's `cwd` follows the shell and may be a subdirectory.
+const root = process.env.CLAUDE_PROJECT_DIR || input?.cwd || process.cwd();
 const abs = resolve(root, raw);
 const rel = relative(root, abs).split("\\").join("/");
 const name = basename(abs);

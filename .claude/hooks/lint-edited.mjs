@@ -8,7 +8,8 @@ import { relative, resolve } from "node:path";
 let input;
 try { input = JSON.parse(readFileSync(0, "utf8")); } catch { process.exit(0); }
 const file = input?.tool_input?.file_path;
-const root = input?.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
+// CLAUDE_PROJECT_DIR first: it stays the project root after a `cd` into a subdirectory.
+const root = process.env.CLAUDE_PROJECT_DIR || input?.cwd || process.cwd();
 if (!file || !/\.(ts|tsx|mts|cts|mjs|js)$/.test(file)) process.exit(0);
 const abs = resolve(root, file);
 const rel = relative(root, abs);

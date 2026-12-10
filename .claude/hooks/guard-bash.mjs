@@ -124,8 +124,15 @@ for (const seg of allSegments) {
     const targetsMain = refspecs.some((r) => /^(refs\/heads\/)?(main|master)$/.test(destination(r)));
     const onMain = () => {
       const b = currentBranch();
-      if (b === "HEAD") return ""; // detached HEAD: check upstream below
-      return b;
+      if (b !== "HEAD") return b;
+      // Detached HEAD: on main if HEAD is the tip of a local or remote main/master.
+      for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+        try {
+          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
+              execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
+        } catch { /* ref missing */ }
+      }
+      return "";
     };
     const bare = refspecs.length === 0 || refspecs.some((r) => /^HEAD$/.test(r));
     if (targetsMain || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
