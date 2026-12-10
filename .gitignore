@@ -7,3 +7,6 @@ coverage/
 test-results/
 playwright-report/
 release/
+
+# Keep the /release skill folder despite the release/ output rule above
+!.claude/skills/release/
