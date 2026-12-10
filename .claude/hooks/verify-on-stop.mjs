@@ -21,17 +21,22 @@ const PATHS = ["src", "test", "scripts", "package.json", "tsconfig.json", "tscon
   .filter((p) => existsSync(resolve(root, p)));
 let base = "HEAD";
 try { base = git("merge-base", "HEAD", "origin/main"); } catch { /* no origin/main: compare with HEAD */ }
-const changed = [
-  git("diff", "--name-only", base, "--", ...PATHS),
-  git("ls-files", "--others", "--exclude-standard", "--", ...PATHS),
-].join("\n").trim();
-if (!changed) process.exit(0);
+let changed, untracked;
+try {
+  changed = git("diff", "--name-only", base, "--", ...PATHS);
+  untracked = git("ls-files", "--others", "--exclude-standard", "--", ...PATHS);
+} catch { process.exit(0); } // git unavailable: nothing to verify
+if (![changed, untracked].join("\n").trim()) process.exit(0);
 
-const hash = createHash("sha256").update(git("rev-parse", "HEAD")).update(git("diff", "HEAD", "--", ...PATHS));
-for (const f of git("ls-files", "--others", "--exclude-standard", "--", ...PATHS).split("\n").filter(Boolean)) {
-  try { hash.update(f).update(readFileSync(resolve(root, f))); } catch { /* unreadable: skip */ }
-}
-const key = hash.digest("hex");
+const fingerprint = () => {
+  const h = createHash("sha256").update(git("rev-parse", "HEAD")).update(git("diff", "HEAD", "--", ...PATHS));
+  for (const f of git("ls-files", "--others", "--exclude-standard", "--", ...PATHS).split("\n").filter(Boolean)) {
+    try { h.update(f).update(readFileSync(resolve(root, f))); } catch { /* unreadable: skip */ }
+  }
+  return h.digest("hex");
+};
+let key;
+try { key = fingerprint(); } catch { process.exit(0); }
 const stamp = resolve(root, git("rev-parse", "--git-dir"), "claude-verify-stamp");
 if (existsSync(stamp) && readFileSync(stamp, "utf8") === key) process.exit(0);
 
@@ -43,5 +48,5 @@ for (const script of SCRIPTS) {
     process.exit(0);
   }
 }
-writeFileSync(stamp, key);
-process.exit(0);
+// Only cache a pass if the tree did not change while the checks ran.
+try { if (fingerprint() === key) writeFileSync(stamp, key); } catch { /* skip caching */ }
