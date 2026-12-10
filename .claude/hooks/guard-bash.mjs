@@ -31,7 +31,7 @@ const splitOutsideQuotes = (s) => {
     if (c === '"' || c === "'") { q = c; cur += c; continue; }
     const two = s.slice(i, i + 2);
     if (two === "&&" || two === "||") { out.push(cur); cur = ""; i++; continue; }
-    if (c === ";" || c === "\n" || c === "|") { out.push(cur); cur = ""; continue; }
+    if (c === ";" || c === "\n" || c === "|" || c === "&" || c === "(" || c === ")" || c === "{" || c === "}") { out.push(cur); cur = ""; continue; }
     cur += c;
   }
   out.push(cur);
@@ -116,12 +116,16 @@ for (const seg of allSegments) {
       deny("Blocked: pushing a version tag starts the release workflow. Releases happen when the maintainer merges a release PR.");
     }
     const positional = [];
+    let remoteViaOption = false;
     for (let i = 0; i < args.length; i++) {
-      if (/^(-o|--push-option|--repo|--receive-pack|--exec)$/.test(args[i])) { i++; continue; }
+      if (/^--repo=/.test(args[i])) { remoteViaOption = true; continue; }
+      if (args[i] === "--repo") { remoteViaOption = true; i++; continue; }
+      if (/^(-o|--push-option|--receive-pack|--exec)$/.test(args[i])) { i++; continue; }
       if (args[i].startsWith("-")) continue;
       positional.push(args[i]);
     }
-    const refspecs = positional.slice(1);
+    // Without --repo the first positional is the remote; with --repo every positional is a refspec.
+    const refspecs = remoteViaOption ? positional : positional.slice(1);
     // Destination of a refspec: the part after ':' if any, else the whole refspec; '+' = force.
     const destination = (r) => r.replace(/^\+/, "").split(":").pop();
     // A wildcard destination (refs/heads/*:refs/heads/*, *:*) updates every branch, including main.
@@ -154,17 +158,24 @@ for (const seg of allSegments) {
   }
   // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
   const unquoted = stripQuoted(seg);
-  if (/\bgh\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
-  if (/\bgh\s+pr\s+review\b.*--approve\b/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
+  if (/\bgh\b(?:\s+-{1,2}[\w-]+(?:=\S+)?(?:\s+(?!pr\b|issue\b|release\b|api\b|workflow\b|repo\b)\S+)?)*\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+  if (/\bgh\b.*\bpr\s+review\b.*--approve\b/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
   // 4. Publishing.
   if (/\b(vsce|ovsx)\s+(publish|unpublish)\b|\bnpm\s+(publish|unpublish)\b/.test(unquoted)) {
     deny("Blocked: publishing runs only from the release workflow after the maintainer merges a release PR.");
   }
-  if (/\bgh\s+release\s+(create|delete|edit|upload)\b/.test(unquoted)) {
+  if (/\bgh\b.*\brelease\s+(create|delete|edit|upload)\b/.test(unquoted)) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
+  // REST equivalents: PUT /repos/{o}/{r}/pulls/N/merge, and a review submitted with event=APPROVE.
+  if (/\bgh\s+api\b/.test(unquoted) && /\/pulls\/\d+\/merge\b/.test(unquoted)) {
+    deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+  }
+  if (/\bgh\s+api\b/.test(unquoted) && /\/pulls\/\d+\/reviews\b/.test(seg) && /event(=|\s+)["']?APPROVE/i.test(seg)) {
+    deny("Blocked: approving reviews is the maintainer's call.");
+  }
   // Workflow names can be quoted (`gh workflow run "release.yml"`), so compare argument contents without quotes.
-  if (/\bgh\s+workflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
+  if (/\bgh\b.*\bworkflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
 }
