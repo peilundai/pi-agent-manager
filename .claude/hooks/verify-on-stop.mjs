@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Stop: before Claude finishes, run the npm scripts named in argv (default: check test) when code changed
+// Stop: before Claude finishes, run the npm scripts named in argv (default when none: check test) when code changed
 // since the merge-base with origin/main and the result isn't already known.
 // Blocks the stop with the failure output; caches a pass in .git so it runs once per state.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";

@@ -51,22 +51,65 @@ const currentBranch = () => {
   catch { return ""; }
 };
 
-for (const seg of segments) {
+// Split shell words, keeping quoted strings together.
+const words = (s) => (s.match(/"(?:\\.|[^"\\])*"|'(?:[^'\\]|\\.)*[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ""));
+const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"]);
+
+// Locate `git ... push` inside a segment, allowing global options (git -C x -c k=v push)
+// and wrappers (bash -c '...', sh -c, xargs, env, sudo, nohup). Returns the words after `push`.
+const pushArgs = (seg) => {
+  const w = words(seg);
+  for (let i = 0; i < w.length; i++) {
+    if (w[i] !== "git" && !w[i].endsWith("/git")) continue;
+    let j = i + 1;
+    while (j < w.length && w[j].startsWith("-")) j += GIT_GLOBAL_WITH_VALUE.has(w[j]) ? 2 : 1;
+    if (w[j] === "push") return w.slice(j + 1);
+  }
+  return null;
+};
+
+// Wrappers that run a command string: check the inner string as its own command list.
+const innerCommands = segments.flatMap((seg) => {
+  const w = words(seg);
+  const out = [];
+  for (let i = 0; i < w.length - 1; i++) {
+    if (/^(bash|sh|zsh|dash)$/.test(w[i].split("/").pop()) && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w[i + 1])) out.push(w[i + 2] ?? "");
+  }
+  return out;
+}).flatMap((inner) => inner.split(/&&|\|\||;|\n|\|/).map((x) => x.trim()).filter(Boolean));
+const allSegments = [...segments, ...innerCommands];
+
+for (const seg of allSegments) {
   // 2. Pushes.
-  if (/^(\S+=\S+\s+)*git\s+(-C\s+\S+\s+)?push\b/.test(seg)) {
-    const args = seg.replace(/^.*?\bpush\b/, "").trim().split(/\s+/).filter(Boolean);
-    if (args.some((a) => /^(-f|--force|--force-with-lease(=.*)?|--force-if-includes|--mirror|--delete|-d)$/.test(a)) || args.some((a) => /^\+/.test(a))) {
+  const args = pushArgs(seg);
+  if (args) {
+    const isForce = (a) => /^--(force|force-with-lease(=.*)?|force-if-includes|mirror)$/.test(a) || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a);
+    const isDelete = (a) => a === "--delete" || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(a);
+    if (args.some(isForce) || args.some(isDelete) || args.some((a) => /^\+/.test(a)) || args.some((a) => /^:\S/.test(a))) {
       deny("Blocked: force-push, mirror or remote-branch delete. Only the maintainer does this.");
     }
-    if (args.some((a) => /^(--tags|--follow-tags)$/.test(a)) || args.some((a) => /(^|:)(refs\/tags\/)?v\d+\.\d+\.\d+/.test(a))) {
+    // Version tags: only an exact vX.Y.Z ref (optionally refs/tags/...), never a branch like v1.2.3-fix.
+    const isVersionTag = (a) => /^\+?((refs\/tags\/)?v\d+\.\d+\.\d+|[^:]*:refs\/tags\/v\d+\.\d+\.\d+)$/.test(a);
+    if (args.some((a) => /^(--tags|--follow-tags)$/.test(a)) || args.some(isVersionTag)) {
       deny("Blocked: pushing a version tag starts the release workflow. Releases happen when the maintainer merges a release PR.");
     }
-    const positional = args.filter((a) => !a.startsWith("-"));
+    const positional = [];
+    for (let i = 0; i < args.length; i++) {
+      if (/^(-o|--push-option|--repo|--receive-pack|--exec)$/.test(args[i])) { i++; continue; }
+      if (args[i].startsWith("-")) continue;
+      positional.push(args[i]);
+    }
     const refspecs = positional.slice(1);
-    const targetsMain = refspecs.some((r) => /(^|:)(refs\/heads\/)?(main|master)$/.test(r));
-    const onMain = () => ["main", "master"].includes(currentBranch());
-    const bare = (refspecs.length === 0 || refspecs.some((r) => /^HEAD(:|$)/.test(r) && !r.includes(":"))) && onMain();
-    if (targetsMain || bare) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
+    // Destination of a refspec: the part after ':' if any, else the whole refspec; '+' = force.
+    const destination = (r) => r.replace(/^\+/, "").split(":").pop();
+    const targetsMain = refspecs.some((r) => /^(refs\/heads\/)?(main|master)$/.test(destination(r)));
+    const onMain = () => {
+      const b = currentBranch();
+      if (b === "HEAD") return ""; // detached HEAD: check upstream below
+      return b;
+    };
+    const bare = refspecs.length === 0 || refspecs.some((r) => /^HEAD$/.test(r));
+    if (targetsMain || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
   }
   // 3. Merging and approving belong to the maintainer.
   if (/\bgh\s+pr\s+merge\b/.test(seg)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");

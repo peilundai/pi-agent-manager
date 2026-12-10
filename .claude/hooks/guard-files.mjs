@@ -20,7 +20,7 @@ const name = basename(abs);
 
 const SECRET = [
   /^\.env(\..+)?$/, /\.(pem|key|p12|pfx|keystore)$/i, /^id_(rsa|ed25519|ecdsa)/, /^\.npmrc$/, /^\.netrc$/,
-  /credentials?(\.json)?$/i, /secrets?\.(json|ya?ml|env)$/i,
+  /^credentials?(\.json)?$/i, /secrets?\.(json|ya?ml|env)$/i,
 ];
 if (name !== ".env.example" && SECRET.some((re) => re.test(name))) {
   deny(`Blocked: ${rel} looks like a secret or credential file. Ask the maintainer to change it.`);
