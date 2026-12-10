@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// PreToolUse(Bash): guardrails for rules that must never fail. Best-effort: a string match that
+// PreToolUse(Bash): accident guardrails for rules that must never fail. Best-effort: a string match that
 // catches ordinary commands but not deliberate bypasses (eval, $(...), aliases, variables).
 // Denies: AI attribution in commits/PRs/comments/releases, agent commit authors,
 // pushes to main, force-pushes, tag pushes (they trigger releases), merging,
@@ -35,6 +35,9 @@ const splitOutsideQuotes = (s) => {
     cur += c;
   }
   out.push(cur);
+  // Unterminated quote (e.g. an apostrophe in a heredoc body): fall back to the naive split,
+  // which can over-block but never lets a later command slip through unseen.
+  if (q) return s.split(/&&|\|\||;|\n|\|/).map((x) => x.trim()).filter(Boolean);
   return out.map((x) => x.trim()).filter(Boolean);
 };
 const segments = splitOutsideQuotes(cmd);
