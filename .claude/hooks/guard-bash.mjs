@@ -111,14 +111,28 @@ const isDirChange = (seg) => /^(cd|pushd)\s/.test(seg.trim());
 const applyCd = (base, seg) => {
   const w = words(seg.trim());
   if (w[0] !== "cd" || w.length < 2 || w[1] === "-") return base;
-  const t = w[1] === "~" || w[1].startsWith("~/") ? homedir() + w[1].slice(1) : w[1];
-  return resolve(base, t);
+  const d = literalDir(base, w[1]);
+  return d && existsSync(d) ? d : base;
 };
+// A directory argument we can resolve literally; null if it depends on the shell (variables, $(...), ~user).
+const literalDir = (base, t) => {
+  if (t == null || /[$`]/.test(t) || /^~[^/]/.test(t)) return null;
+  return resolve(base, t === "~" || t.startsWith("~/") ? homedir() + t.slice(1) : t);
+};
+// Where the push runs, plus whether that location is known. If a `cd`/`-C`/`--work-tree`/`--git-dir`
+// target can't be resolved, the check also looks at the session cwd and denies if either is on main.
 const pushDir = (base, repo) => {
-  let d = base;
-  for (const c of repo.dirs) d = resolve(d, c ?? "");
-  if (repo.workTree) d = resolve(d, repo.workTree);
-  return { cwd: d, gitDir: repo.gitDir ? resolve(d, repo.gitDir) : null };
+  let d = base; let known = base === cwd || existsSync(base);
+  for (const c of [...repo.dirs, repo.workTree]) {
+    if (c == null) continue;
+    const n = literalDir(d, c);
+    if (n === null) { known = false; continue; }
+    d = n;
+  }
+  if (!existsSync(d)) known = false;
+  const g = repo.gitDir ? literalDir(d, repo.gitDir) : null;
+  if (repo.gitDir && g === null) known = false;
+  return { cwd: d, gitDir: g, known };
 };
 
 // Wrappers that run a command string: check the inner string as its own command list.
@@ -176,8 +190,8 @@ for (const seg of allSegments) {
       return rx.test("main") || rx.test("refs/heads/main") || rx.test("master") || rx.test("refs/heads/master");
     });
     const pushesAllBranches = args.some((a) => /^--(all|branches)$/.test(a));
-    const onMain = () => {
-      const b = currentBranch(at);
+    const onMain = (where = at) => {
+      const b = currentBranch(where);
       const env = at.gitDir ? { ...process.env, GIT_DIR: at.gitDir } : process.env;
       if (b !== "HEAD") return b;
       // Detached HEAD: on main if HEAD is the tip of a local or remote main/master.
@@ -193,7 +207,9 @@ for (const seg of allSegments) {
     const isHeadSynonym = (r) => /^(HEAD|@)(~0|\^0)?$|^HEAD@\{0\}$|^@\{0\}$/.test(r);
     const pushesCurrentUpstream = refspecs.some((r) => r === "@{u}" || r === "@{upstream}");
     const bare = refspecs.length === 0 || refspecs.some(isHeadSynonym) || pushesCurrentUpstream || pushesAllBranches;
-    if (targetsMain || pushesAllBranches || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
+    const isMain = (b) => ["main", "master"].includes(b);
+    const bareOnMain = bare && (isMain(onMain()) || (!at.known && isMain(onMain({ cwd, gitDir: null }))));
+    if (targetsMain || pushesAllBranches || bareOnMain) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
   }
   const GH_API = /\bgh(?:\.(?:exe|cmd|bat))?\s+api\b/;
   // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
