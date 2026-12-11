@@ -199,8 +199,8 @@ for (const seg of allSegments) {
       // Detached HEAD: on main if HEAD is the tip of a local or remote main/master.
       for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
         try {
-          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd: at.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
-              execFileSync("git", ["rev-parse", "HEAD"], { cwd: at.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
+          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd: where.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
+              execFileSync("git", ["rev-parse", "HEAD"], { cwd: where.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
         } catch { /* ref missing */ }
       }
       return "";
