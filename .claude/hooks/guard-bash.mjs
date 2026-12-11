@@ -91,8 +91,11 @@ const pushArgs = (seg) => {
     if (exeName(w[i]) !== "git") continue;
     let j = i + 1;
     const repo = { dirs: [], gitDir: null, workTree: null };
+    let matching = false;
     while (j < w.length && w[j].startsWith("-")) {
       const a = w[j];
+      // `git -c push.default=matching push` pushes every branch that exists on both sides, main included.
+      if (a === "-c" && /^push\.default=matching$/i.test(w[j + 1] ?? "")) matching = true;
       const eq = a.indexOf("=");
       const [name, inline] = a.startsWith("--") && eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : [a, null];
       if (name === "-C" || name === "--git-dir" || name === "--work-tree") {
@@ -105,7 +108,18 @@ const pushArgs = (seg) => {
       }
       j += GIT_GLOBAL_WITH_VALUE.has(a) ? 2 : 1;
     }
-    if (w[j] === "push") return { args: w.slice(j + 1), repo };
+    if (w[j] === "push") return { args: w.slice(j + 1), repo, matching };
+    // `git subtree push [-P <prefix>] <remote> <ref>` pushes too; drop the prefix so <remote> <ref> remain.
+    if (w[j] === "subtree" && w.slice(j + 1).includes("push")) {
+      const rest = w.slice(j + 1);
+      const args = [];
+      for (let k = 0; k < rest.length; k++) {
+        if (rest[k] === "push") continue;
+        if (rest[k] === "-P" || rest[k] === "--prefix") { k++; continue; }
+        args.push(rest[k]);
+      }
+      return { args, repo, matching };
+    }
   }
   return null;
 };
@@ -195,6 +209,8 @@ for (const seg of allSegments) {
       return rx.test("main") || rx.test("refs/heads/main") || rx.test("master") || rx.test("refs/heads/master");
     });
     const pushesAllBranches = args.some((a) => /^--(all|branches)$/.test(a));
+    // A bare ':' refspec, or push.default=matching with no refspec, pushes every matching branch.
+    const pushesMatching = refspecs.includes(":") || refspecs.includes("+:") || (push.matching && refspecs.length === 0);
     const onMain = (where = at) => {
       const b = currentBranch(where);
       const env = where.gitDir ? { ...process.env, GIT_DIR: where.gitDir } : process.env;
@@ -214,7 +230,7 @@ for (const seg of allSegments) {
     const bare = refspecs.length === 0 || refspecs.some(isHeadSynonym) || pushesCurrentUpstream || pushesAllBranches;
     const isMain = (b) => ["main", "master"].includes(b);
     const bareOnMain = bare && (isMain(onMain()) || (!at.known && isMain(onMain({ cwd, gitDir: null }))));
-    if (targetsMain || pushesAllBranches || bareOnMain) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
+    if (targetsMain || pushesAllBranches || pushesMatching || bareOnMain) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
   }
   const GH_API = /\bgh(?:\.(?:exe|cmd|bat))?\s+api\b/;
   // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
