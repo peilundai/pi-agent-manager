@@ -7,6 +7,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
+import { homedir } from "node:os";
 
 const deny = (reason) => {
   process.stdout.write(JSON.stringify({
@@ -14,6 +15,9 @@ const deny = (reason) => {
   }));
   process.exit(0);
 };
+// Deny if the guard itself crashes, so a bug here never lets the call through
+// (Claude Code before v2.1.295 ignores onFailure: "block" in settings.json).
+process.on("uncaughtException", (e) => deny(`guard-bash: internal error (${e?.message ?? e}); blocked to be safe`));
 
 let input;
 try { input = JSON.parse(readFileSync(0, "utf8")); } catch { deny("guard-bash: could not parse hook input"); }
@@ -31,7 +35,9 @@ const splitOutsideQuotes = (s) => {
     if (c === '"' || c === "'") { q = c; cur += c; continue; }
     const two = s.slice(i, i + 2);
     if (two === "&&" || two === "||") { out.push(cur); cur = ""; i++; continue; }
-    if (c === ";" || c === "\n" || c === "|") { out.push(cur); cur = ""; continue; }
+    // Braces inside a git revision such as HEAD@{0} or @{u} are not grouping braces.
+    const revBrace = (c === "{" && s[i - 1] === "@") || (c === "}" && /@\{[^{}]*$/.test(cur));
+    if (c === ";" || c === "\n" || c === "|" || c === "&" || c === "(" || c === ")" || ((c === "{" || c === "}") && !revBrace)) { out.push(cur); cur = ""; continue; }
     cur += c;
   }
   out.push(cur);
@@ -65,13 +71,16 @@ if (WRITES.test(cmd)) {
   }
 }
 
-const currentBranch = () => {
-  try { return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+const currentBranch = (at = { cwd, gitDir: null }) => {
+  const env = at.gitDir ? { ...process.env, GIT_DIR: at.gitDir } : process.env;
+  try { return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: at.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
   catch { return ""; }
 };
 
 // Split shell words, keeping quoted strings together.
-const words = (s) => (s.match(/"(?:\\.|[^"\\])*"|'(?:[^'\\]|\\.)*[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ""));
+const words = (s) => (s.match(/"(?:\\.|[^"\\])*"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ""));
+// Executable name without a path or a Windows suffix: "/usr/bin/git" -> "git", "gh.exe" -> "gh".
+const exeName = (w) => w.split(/[\\/]/).pop().replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
 const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"]);
 
 // Locate `git ... push` inside a segment, allowing global options (git -C x -c k=v push)
@@ -79,12 +88,70 @@ const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "
 const pushArgs = (seg) => {
   const w = words(seg);
   for (let i = 0; i < w.length; i++) {
-    if (w[i] !== "git" && !w[i].endsWith("/git")) continue;
+    if (exeName(w[i]) !== "git") continue;
     let j = i + 1;
-    while (j < w.length && w[j].startsWith("-")) j += GIT_GLOBAL_WITH_VALUE.has(w[j]) ? 2 : 1;
-    if (w[j] === "push") return w.slice(j + 1);
+    const repo = { dirs: [], gitDir: null, workTree: null };
+    let matching = false;
+    while (j < w.length && w[j].startsWith("-")) {
+      const a = w[j];
+      // `git -c push.default=matching push` pushes every branch that exists on both sides, main included.
+      if (a === "-c" && /^push\.default=matching$/i.test(w[j + 1] ?? "")) matching = true;
+      const eq = a.indexOf("=");
+      const [name, inline] = a.startsWith("--") && eq > 0 ? [a.slice(0, eq), a.slice(eq + 1)] : [a, null];
+      if (name === "-C" || name === "--git-dir" || name === "--work-tree") {
+        const v = inline ?? w[j + 1];
+        if (name === "-C") repo.dirs.push(v);
+        else if (name === "--git-dir") repo.gitDir = v;
+        else repo.workTree = v;
+        j += inline === null ? 2 : 1;
+        continue;
+      }
+      j += GIT_GLOBAL_WITH_VALUE.has(a) ? 2 : 1;
+    }
+    if (w[j] === "push") return { args: w.slice(j + 1), repo, matching };
+    // `git subtree push [-P <prefix>] <remote> <ref>` pushes too; drop the prefix so <remote> <ref> remain.
+    if (w[j] === "subtree" && w.slice(j + 1).includes("push")) {
+      const rest = w.slice(j + 1);
+      const args = [];
+      for (let k = 0; k < rest.length; k++) {
+        if (rest[k] === "push") continue;
+        if (rest[k] === "-P" || rest[k] === "--prefix") { k++; continue; }
+        args.push(rest[k]);
+      }
+      return { args, repo, matching };
+    }
   }
   return null;
+};
+
+// Directory the push runs in: the shell cwd after any earlier `cd`, then git's own -C chain.
+// Other directory changes (pushd, subshells, variables) are not tracked; the guard is best-effort.
+const isDirChange = (seg) => /^(cd|pushd)\s/.test(seg.trim());
+const applyCd = (base, seg) => {
+  const w = words(seg.trim());
+  if (w[0] !== "cd" || w.length < 2 || w[1] === "-") return base;
+  const d = literalDir(base, w[1]);
+  return d && existsSync(d) ? d : base;
+};
+// A directory argument we can resolve literally; null if it depends on the shell (variables, $(...), ~user).
+const literalDir = (base, t) => {
+  if (t == null || /[$`]/.test(t) || /^~[^/]/.test(t)) return null;
+  return resolve(base, t === "~" || t.startsWith("~/") ? homedir() + t.slice(1) : t);
+};
+// Where the push runs, plus whether that location is known. If a `cd`/`-C`/`--work-tree`/`--git-dir`
+// target can't be resolved, the check also looks at the session cwd and denies if either is on main.
+const pushDir = (base, repo) => {
+  let d = base; let known = base === cwd || existsSync(base);
+  for (const c of [...repo.dirs, repo.workTree]) {
+    if (c == null) continue;
+    const n = literalDir(d, c);
+    if (n === null) { known = false; continue; }
+    d = n;
+  }
+  if (!existsSync(d)) known = false;
+  const g = repo.gitDir ? literalDir(d, repo.gitDir) : null;
+  if (repo.gitDir && g === null) known = false;
+  return { cwd: d, gitDir: g, known };
 };
 
 // Wrappers that run a command string: check the inner string as its own command list.
@@ -101,10 +168,14 @@ const stripQuoted = (s) => s.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, " ");
 
 const allSegments = [...segments, ...innerCommands];
 
+let shellCwd = cwd;
 for (const seg of allSegments) {
+  if (isDirChange(seg)) { shellCwd = applyCd(shellCwd, seg); continue; }
   // 2. Pushes.
-  const args = pushArgs(seg);
-  if (args) {
+  const push = pushArgs(seg);
+  if (push) {
+    const { args, repo } = push;
+    const at = pushDir(shellCwd, repo);
     const isForce = (a) => /^--(force|force-with-lease(=.*)?|force-if-includes|mirror)$/.test(a) || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a);
     const isDelete = (a) => a === "--delete" || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(a);
     if (args.some(isForce) || args.some(isDelete) || args.some((a) => /^\+/.test(a)) || args.some((a) => /^:\S/.test(a))) {
@@ -116,12 +187,16 @@ for (const seg of allSegments) {
       deny("Blocked: pushing a version tag starts the release workflow. Releases happen when the maintainer merges a release PR.");
     }
     const positional = [];
+    let remoteViaOption = false;
     for (let i = 0; i < args.length; i++) {
-      if (/^(-o|--push-option|--repo|--receive-pack|--exec)$/.test(args[i])) { i++; continue; }
+      if (/^--repo=/.test(args[i])) { remoteViaOption = true; continue; }
+      if (args[i] === "--repo") { remoteViaOption = true; i++; continue; }
+      if (/^(-o|--push-option|--receive-pack|--exec)$/.test(args[i])) { i++; continue; }
       if (args[i].startsWith("-")) continue;
       positional.push(args[i]);
     }
-    const refspecs = positional.slice(1);
+    // Without --repo the first positional is the remote; with --repo every positional is a refspec.
+    const refspecs = remoteViaOption ? positional : positional.slice(1);
     // Destination of a refspec: the part after ':' if any, else the whole refspec; '+' = force.
     const destination = (r) => r.replace(/^\+/, "").split(":").pop();
     // A wildcard destination (refs/heads/*:refs/heads/*, *:*) updates every branch, including main.
@@ -134,14 +209,17 @@ for (const seg of allSegments) {
       return rx.test("main") || rx.test("refs/heads/main") || rx.test("master") || rx.test("refs/heads/master");
     });
     const pushesAllBranches = args.some((a) => /^--(all|branches)$/.test(a));
-    const onMain = () => {
-      const b = currentBranch();
+    // A bare ':' refspec, or push.default=matching with no refspec, pushes every matching branch.
+    const pushesMatching = refspecs.includes(":") || refspecs.includes("+:") || (push.matching && refspecs.length === 0);
+    const onMain = (where = at) => {
+      const b = currentBranch(where);
+      const env = where.gitDir ? { ...process.env, GIT_DIR: where.gitDir } : process.env;
       if (b !== "HEAD") return b;
       // Detached HEAD: on main if HEAD is the tip of a local or remote main/master.
       for (const ref of ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
         try {
-          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
-              execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
+          if (execFileSync("git", ["rev-parse", "--verify", "-q", ref], { cwd: where.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() ===
+              execFileSync("git", ["rev-parse", "HEAD"], { cwd: where.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) return "main";
         } catch { /* ref missing */ }
       }
       return "";
@@ -150,21 +228,41 @@ for (const seg of allSegments) {
     const isHeadSynonym = (r) => /^(HEAD|@)(~0|\^0)?$|^HEAD@\{0\}$|^@\{0\}$/.test(r);
     const pushesCurrentUpstream = refspecs.some((r) => r === "@{u}" || r === "@{upstream}");
     const bare = refspecs.length === 0 || refspecs.some(isHeadSynonym) || pushesCurrentUpstream || pushesAllBranches;
-    if (targetsMain || pushesAllBranches || (bare && ["main", "master"].includes(onMain()))) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
+    const isMain = (b) => ["main", "master"].includes(b);
+    const bareOnMain = bare && (isMain(onMain()) || (!at.known && isMain(onMain({ cwd, gitDir: null }))));
+    if (targetsMain || pushesAllBranches || pushesMatching || bareOnMain) deny("Blocked: never push to main. Push a feature branch and open a pull request.");
   }
+  const GH_API = /\bgh(?:\.(?:exe|cmd|bat))?\s+api\b/;
   // 3. Merging and approving belong to the maintainer (quoted text is a message, not a command).
   const unquoted = stripQuoted(seg);
-  if (/\bgh\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
-  if (/\bgh\s+pr\s+review\b.*--approve\b/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b(?:\s+-{1,2}[\w-]+(?:=\S+)?(?:\s+(?!pr\b|issue\b|release\b|api\b|workflow\b|repo\b)\S+)?)*\s+pr\s+merge\b/.test(unquoted)) deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\bpr\s+review\b/.test(unquoted) && /(?:^|\s)(?:--approve|-[a-zA-Z]*a)(?:[=\s]|$)/.test(unquoted)) deny("Blocked: approving reviews is the maintainer's call.");
   // 4. Publishing.
   if (/\b(vsce|ovsx)\s+(publish|unpublish)\b|\bnpm\s+(publish|unpublish)\b/.test(unquoted)) {
     deny("Blocked: publishing runs only from the release workflow after the maintainer merges a release PR.");
   }
-  if (/\bgh\s+release\s+(create|delete|edit|upload)\b/.test(unquoted)) {
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\brelease\s+(create|delete|edit|upload)\b/.test(unquoted)) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
+  // REST equivalents: PUT /repos/{o}/{r}/pulls/N/merge, and a review submitted with event=APPROVE.
+  if (GH_API.test(unquoted) && /\/pulls\/\d+\/merge\b/.test(unquoted)) {
+    deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+  }
+  if (GH_API.test(unquoted) && /\/pulls\/\d+\/reviews\b/.test(seg) && /event(=|\s+)["']?APPROVE/i.test(seg)) {
+    deny("Blocked: approving reviews is the maintainer's call.");
+  }
+  // GraphQL: mergePullRequest / enablePullRequestAutoMerge merge a PR; an approving review uses event: APPROVE.
+  // The mutation is usually inside a quoted query string, so match the raw segment.
+  if (GH_API.test(unquoted) && /\bgraphql\b/.test(unquoted)) {
+    if (/\b(mergePullRequest|enablePullRequestAutoMerge)\b/.test(seg)) {
+      deny("Blocked: the maintainer merges pull requests. Hand over the PR with proof instead.");
+    }
+    if (/\bAPPROVE\b/.test(seg) && /\b(addPullRequestReview|submitPullRequestReview)\b/.test(seg)) {
+      deny("Blocked: approving reviews is the maintainer's call.");
+    }
+  }
   // Workflow names can be quoted (`gh workflow run "release.yml"`), so compare argument contents without quotes.
-  if (/\bgh\s+workflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
+  if (/\bgh(?:\.(?:exe|cmd|bat))?\b.*\bworkflow\s+run\b/.test(unquoted) && words(seg).some((w) => /(^|\/)release(\.ya?ml)?$/.test(w))) {
     deny("Blocked: releases are created by .github/workflows/release.yml, not by hand.");
   }
 }
