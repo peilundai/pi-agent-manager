@@ -15,6 +15,9 @@ const deny = (reason) => {
   }));
   process.exit(0);
 };
+// Deny if the guard itself crashes, so a bug here never lets the call through
+// (Claude Code before v2.1.295 ignores onFailure: "block" in settings.json).
+process.on("uncaughtException", (e) => deny(`guard-bash: internal error (${e?.message ?? e}); blocked to be safe`));
 
 let input;
 try { input = JSON.parse(readFileSync(0, "utf8")); } catch { deny("guard-bash: could not parse hook input"); }
